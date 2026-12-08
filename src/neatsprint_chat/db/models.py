@@ -84,3 +84,44 @@ class ChatRead(Base, TenantMixin):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+REPORT_REASONS = ("SPAM", "ABUSE", "OFF_TOPIC", "OTHER")
+REPORT_STATUSES = ("OPEN", "RESOLVED", "DISMISSED")
+
+
+class ChatMessageReport(Base, TenantMixin, TimestampMixin):
+    """A member's report about a message, reviewed by a moderator (P2-T16)."""
+
+    __tablename__ = "chat_message_reports"
+    __table_args__ = (
+        UniqueConstraint("message_id", "reporter_id", name="uq_chat_reports_reporter"),
+        Index("ix_chat_reports_status", "tenant_id", "status", "created_at"),
+        CheckConstraint(
+            "reason IN ('SPAM','ABUSE','OFF_TOPIC','OTHER')", name="reason"
+        ),
+        CheckConstraint(
+            "status IN ('OPEN','RESOLVED','DISMISSED')", name="status"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=new_id
+    )
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("chat_channels.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    message_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("chat_messages.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    reporter_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    reason: Mapped[str] = mapped_column(String(16), nullable=False)
+    detail: Mapped[str | None] = mapped_column(String(1000))
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN")
+    resolved_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_note: Mapped[str | None] = mapped_column(String(500))

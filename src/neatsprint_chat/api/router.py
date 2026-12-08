@@ -30,9 +30,11 @@ from neatsprint_chat.api.schemas import (
     MessageCreate,
     MessageUpdate,
     ReadRequest,
+    ReportCreate,
+    ReportResolve,
     TicketOut,
 )
-from neatsprint_chat.db.models import ChatChannel, ChatMessage, ChatRead
+from neatsprint_chat.db.models import ChatChannel, ChatMessage, ChatMessageReport, ChatRead
 from neatsprint_chat.services.chat import (
     channel_payload,
     enforce_rate_limit,
@@ -49,6 +51,7 @@ SessionDep = Annotated[AsyncSession, Depends(get_tenant_session)]
 ChannelView = Annotated[Principal, Depends(require_permission("chat:channel:view"))]
 ChannelManage = Annotated[Principal, Depends(require_permission("chat:channel:manage"))]
 MessageSend = Annotated[Principal, Depends(require_permission("chat:message:send"))]
+ModeratePrincipal = Annotated[Principal, Depends(require_permission("chat:message:moderate"))]
 AnyPrincipal = Annotated[Principal, Depends(get_principal)]
 
 MANAGE_PERMISSION = "chat:channel:manage"
@@ -400,6 +403,196 @@ async def delete_message(
         {"type": "message_deleted", "channel_id": str(message.channel_id), "id": str(message.id)},
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def report_payload(
+    report: ChatMessageReport,
+    message: ChatMessage | None,
+    channel: ChatChannel | None,
+) -> dict[str, object]:
+    return {
+        "id": str(report.id),
+        "channel_id": str(report.channel_id),
+        "channel_name": channel.name if channel else None,
+        "message_id": str(report.message_id),
+        "message": message_payload(message) if message else None,
+        "reporter_id": str(report.reporter_id),
+        "reason": report.reason,
+        "detail": report.detail,
+        "status": report.status,
+        "resolved_by": str(report.resolved_by) if report.resolved_by else None,
+        "resolved_at": report.resolved_at.isoformat() if report.resolved_at else None,
+        "resolution_note": report.resolution_note,
+        "created_at": report.created_at.isoformat(),
+    }
+
+
+async def _report_payload(
+    session: AsyncSession, report: ChatMessageReport
+) -> dict[str, object]:
+    message = await session.get(ChatMessage, report.message_id)
+    channel = await session.get(ChatChannel, report.channel_id)
+    return report_payload(report, message, channel)
+
+
+@router.post(
+    "/messages/{message_id}/report",
+    status_code=status.HTTP_201_CREATED,
+    summary="Report a message to moderators",
+)
+async def report_message(
+    message_id: UUID,
+    payload: ReportCreate,
+    principal: ChannelView,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    message = await session.get(ChatMessage, message_id)
+    if message is None or message.tenant_id != principal.tenant_id:
+        raise ApiError(404, "not_found", "Message not found.")
+    await accessible_channel(
+        session, request, principal, message.channel_id, require_send=True
+    )
+    if message.author_id == principal.user_id:
+        raise ApiError(403, "self_report_forbidden", "You cannot report your own message.")
+    if message.deleted_at is not None:
+        raise ApiError(404, "not_found", "Message not found.")
+    existing = (
+        await session.execute(
+            select(ChatMessageReport).where(
+                ChatMessageReport.message_id == message_id,
+                ChatMessageReport.reporter_id == principal.user_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return JSONResponse(envelope(request, await _report_payload(session, existing)))
+    report = ChatMessageReport(
+        id=new_id(),
+        tenant_id=principal.tenant_id,
+        channel_id=message.channel_id,
+        message_id=message_id,
+        reporter_id=principal.user_id,
+        reason=payload.reason,
+        detail=(payload.detail or "").strip() or None,
+        status="OPEN",
+        created_by=principal.user_id,
+    )
+    session.add(report)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        existing = (
+            await session.execute(
+                select(ChatMessageReport).where(
+                    ChatMessageReport.message_id == message_id,
+                    ChatMessageReport.reporter_id == principal.user_id,
+                )
+            )
+        ).scalar_one()
+        return JSONResponse(envelope(request, await _report_payload(session, existing)))
+    return JSONResponse(
+        envelope(request, await _report_payload(session, report)),
+        status_code=status.HTTP_201_CREATED,
+    )
+
+
+@router.get("/reports/count", summary="Open report count for moderators")
+async def report_count(
+    principal: ModeratePrincipal, request: Request, session: SessionDep
+) -> JSONResponse:
+    count = (
+        await session.execute(
+            select(func.count())
+            .select_from(ChatMessageReport)
+            .where(
+                ChatMessageReport.tenant_id == principal.tenant_id,
+                ChatMessageReport.status == "OPEN",
+            )
+        )
+    ).scalar_one()
+    return JSONResponse(envelope(request, {"open": int(count)}))
+
+
+@router.get("/reports", summary="Moderator report queue")
+async def list_reports(
+    principal: ModeratePrincipal,
+    request: Request,
+    session: SessionDep,
+    status_filter: str = Query(
+        default="OPEN", alias="status", pattern="^(OPEN|RESOLVED|DISMISSED|ALL)$"
+    ),
+    limit: int = Query(default=100, ge=1, le=200),
+) -> JSONResponse:
+    query = select(ChatMessageReport).where(
+        ChatMessageReport.tenant_id == principal.tenant_id
+    )
+    if status_filter != "ALL":
+        query = query.where(ChatMessageReport.status == status_filter)
+    reports = list(
+        (
+            await session.execute(
+                query.order_by(ChatMessageReport.created_at.asc()).limit(limit)
+            )
+        ).scalars()
+    )
+    payload = [await _report_payload(session, report) for report in reports]
+    return JSONResponse(envelope(request, payload))
+
+
+@router.post("/reports/{report_id}/resolve", summary="Resolve a report")
+async def resolve_report(
+    report_id: UUID,
+    payload: ReportResolve,
+    principal: ModeratePrincipal,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    report = await session.get(ChatMessageReport, report_id)
+    if report is None or report.tenant_id != principal.tenant_id:
+        raise ApiError(404, "not_found", "Report not found.")
+    if report.status != "OPEN":
+        raise ApiError(409, "report_resolved", "That report is already resolved.")
+    message = await session.get(ChatMessage, report.message_id)
+    if message is None:
+        raise ApiError(404, "not_found", "Message not found.")
+    if payload.action == "DELETE_MESSAGE":
+        if message.deleted_at is None:
+            message.deleted_at = now()
+            message.updated_by = principal.user_id
+        others = (
+            await session.execute(
+                select(ChatMessageReport).where(
+                    ChatMessageReport.message_id == report.message_id,
+                    ChatMessageReport.status == "OPEN",
+                )
+            )
+        ).scalars()
+        for other in others:
+            other.status = "RESOLVED"
+            other.resolved_by = principal.user_id
+            other.resolved_at = now()
+            other.resolution_note = payload.note or "Message deleted"
+        report.status = "RESOLVED"
+    else:
+        report.status = "DISMISSED"
+    report.resolved_by = principal.user_id
+    report.resolved_at = now()
+    report.resolution_note = (payload.note or "").strip() or None
+    report.updated_by = principal.user_id
+    await session.commit()
+    if payload.action == "DELETE_MESSAGE":
+        await publish(
+            request,
+            f"chat:channel:{report.channel_id}",
+            {
+                "type": "message_deleted",
+                "channel_id": str(report.channel_id),
+                "id": str(report.message_id),
+            },
+        )
+    return JSONResponse(envelope(request, await _report_payload(session, report)))
 
 
 @router.post("/channels/{channel_id}/read", summary="Mark a channel read")

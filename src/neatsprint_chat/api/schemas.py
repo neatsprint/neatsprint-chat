@@ -38,3 +38,13 @@ class TicketOut(BaseModel):
     ticket: str
     expires_in: int
     ws_path: str = "/api/v1/chat/ws"
+
+
+class ReportCreate(BaseModel):
+    reason: Literal["SPAM", "ABUSE", "OFF_TOPIC", "OTHER"]
+    detail: str | None = Field(default=None, max_length=1000)
+
+
+class ReportResolve(BaseModel):
+    action: Literal["DELETE_MESSAGE", "DISMISS"]
+    note: str | None = Field(default=None, max_length=500)
