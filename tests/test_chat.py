@@ -118,3 +118,46 @@ async def test_rate_limit_rejects_over_the_limit_with_retry_after() -> None:
         await enforce_rate_limit(_request(redis, 3), uuid4(), uuid4())
     assert exc.value.status == 429
     assert exc.value.headers == {"Retry-After": "17"}
+
+
+def test_report_payload_carries_the_message_snapshot() -> None:
+    from neatsprint_chat.api.router import report_payload
+    from neatsprint_chat.db.models import ChatMessageReport
+
+    reporter = uuid4()
+    message = ChatMessage(
+        id=uuid4(),
+        tenant_id=uuid4(),
+        channel_id=uuid4(),
+        author_id=uuid4(),
+        body="reported text",
+        mentions=[],
+        created_at=datetime.now(tz=UTC),
+    )
+    channel = ChatChannel(
+        id=message.channel_id,
+        tenant_id=message.tenant_id,
+        team_id=uuid4(),
+        name="Engineering",
+        type="TEAM",
+        created_at=datetime.now(tz=UTC),
+    )
+    report = ChatMessageReport(
+        id=uuid4(),
+        tenant_id=message.tenant_id,
+        channel_id=message.channel_id,
+        message_id=message.id,
+        reporter_id=reporter,
+        reason="ABUSE",
+        detail="please review",
+        status="OPEN",
+        created_at=datetime.now(tz=UTC),
+    )
+
+    payload = report_payload(report, message, channel)
+
+    assert payload["reason"] == "ABUSE"
+    assert payload["status"] == "OPEN"
+    assert payload["channel_name"] == "Engineering"
+    assert payload["message"]["body"] == "reported text"
+    assert payload["reporter_id"] == str(reporter)

@@ -1,0 +1,2 @@
+# Keep container entrypoints LF on Windows checkouts
+docker/*.sh text eol=lf
