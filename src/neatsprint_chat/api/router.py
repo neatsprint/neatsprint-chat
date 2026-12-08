@@ -32,6 +32,7 @@ from neatsprint_chat.api.schemas import (
     ReadRequest,
     ReportCreate,
     ReportResolve,
+    TicketCreate,
     TicketOut,
 )
 from neatsprint_chat.db.models import ChatChannel, ChatMessage, ChatMessageReport, ChatRead
@@ -641,7 +642,9 @@ async def mark_read(
 
 @router.post("/tickets", summary="Mint a single-use WebSocket ticket")
 async def create_ticket(
-    principal: AnyPrincipal, request: Request
+    principal: AnyPrincipal,
+    request: Request,
+    payload: TicketCreate | None = None,
 ) -> JSONResponse:
     redis: Redis | None = getattr(request.app.state, "redis", None)
     if redis is None:
@@ -655,6 +658,7 @@ async def create_ticket(
             "tenant_id": str(principal.tenant_id),
             "roles": list(principal.roles),
             "permissions": sorted(principal.permissions),
+            "client": payload.client if payload is not None else "WEB",
         }
     )
     try:
