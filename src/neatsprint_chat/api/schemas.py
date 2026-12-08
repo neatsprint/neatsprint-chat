@@ -34,6 +34,12 @@ class ReadRequest(BaseModel):
     message_id: UUID
 
 
+class TicketCreate(BaseModel):
+    """Optional client metadata carried onto the socket (P2-T05)."""
+
+    client: Literal["WEB", "DESKTOP", "MOBILE"] = "WEB"
+
+
 class TicketOut(BaseModel):
     ticket: str
     expires_in: int

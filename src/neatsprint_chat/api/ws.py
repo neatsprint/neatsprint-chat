@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 MANAGE_PERMISSION = "chat:channel:manage"
+CLIENT_TYPES = ("WEB", "DESKTOP", "MOBILE")
+DEFAULT_CLIENT = "WEB"
 
 
 def _presence_key(tenant_id: UUID) -> str:
@@ -37,16 +39,44 @@ def _presence_channel(tenant_id: UUID) -> str:
     return f"chat:presence:{tenant_id}"
 
 
-async def _presence_users(redis: Any, tenant_id: UUID) -> list[str]:
+def _connection_state(raw: str) -> tuple[str, str]:
+    """Decode one presence hash value into `(user_id, client)`.
+
+    Values written before `P2-T05` are a bare user id; they are read as the web client so a
+    rolling deploy does not hide anyone until their socket reconnects.
+    """
+    try:
+        decoded = json.loads(raw)
+        user_id = str(decoded["user_id"])
+        client = str(decoded.get("client") or DEFAULT_CLIENT)
+    except (KeyError, TypeError, ValueError):
+        return str(raw), DEFAULT_CLIENT
+    return user_id, client if client in CLIENT_TYPES else DEFAULT_CLIENT
+
+
+def presence_payload(values: list[str]) -> dict[str, list[Any]]:
+    """Aggregate per-connection values into user ids plus the clients each user is on."""
+    clients: dict[str, set[str]] = {}
+    for value in values:
+        user_id, client = _connection_state(str(value))
+        clients.setdefault(user_id, set()).add(client)
+    users = [
+        {"user_id": user_id, "clients": sorted(found)}
+        for user_id, found in sorted(clients.items())
+    ]
+    return {"user_ids": [row["user_id"] for row in users], "users": users}
+
+
+async def _presence_users(redis: Any, tenant_id: UUID) -> dict[str, list[Any]]:
     values = await redis.hvals(_presence_key(tenant_id))
-    return sorted({str(value) for value in values})
+    return presence_payload([str(value) for value in values])
 
 
 async def _publish_presence(redis: Any, tenant_id: UUID) -> None:
-    users = await _presence_users(redis, tenant_id)
+    state = await _presence_users(redis, tenant_id)
     await redis.publish(
         _presence_channel(tenant_id),
-        json.dumps({"type": "presence", "user_ids": users}, separators=(",", ":")),
+        json.dumps({"type": "presence", **state}, separators=(",", ":")),
     )
 
 
@@ -111,13 +141,24 @@ async def chat_ws(
         await websocket.close(code=4401)
         return
 
+    client = str(state.get("client") or DEFAULT_CLIENT)
+    if client not in CLIENT_TYPES:
+        client = DEFAULT_CLIENT
+
     await websocket.accept()
     connection_id = secrets.token_hex(8)
     presence_key = _presence_key(principal.tenant_id)
     subscriptions: set[str] = set()
     lock = asyncio.Lock()
     try:
-        await redis.hset(presence_key, connection_id, str(principal.user_id))
+        await redis.hset(
+            presence_key,
+            connection_id,
+            json.dumps(
+                {"user_id": str(principal.user_id), "client": client},
+                separators=(",", ":"),
+            ),
+        )
         await redis.expire(presence_key, settings.chat_presence_ttl_seconds)
         pubsub = redis.pubsub()
         await pubsub.subscribe(_presence_channel(principal.tenant_id))
@@ -127,7 +168,8 @@ async def chat_ws(
                 {
                     "type": "ready",
                     "user_id": str(principal.user_id),
-                    "user_ids": await _presence_users(redis, principal.tenant_id),
+                    "client": client,
+                    **(await _presence_users(redis, principal.tenant_id)),
                 }
             )
         await _publish_presence(redis, principal.tenant_id)
