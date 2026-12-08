@@ -6,6 +6,7 @@ from neatsprint_chat.main import app
 
 PUBLIC_PATHS = {
     "/api/v1/chat/ping",
+    "/api/v1/chat/ws",
 }
 
 

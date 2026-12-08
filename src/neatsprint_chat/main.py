@@ -13,11 +13,14 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from neatsprint_lib.api import create_health_router, install_platform_middleware
+from neatsprint_lib.auth import TokenVerifier, install_auth
 from neatsprint_lib.db import check_database, create_engine, create_session_factory
 from neatsprint_lib.errors import install_error_handlers
 from neatsprint_lib.logging import configure_logging
+from redis.asyncio import Redis
 
-from neatsprint_chat.api.router import api_router
+from neatsprint_chat.api.router import router as api_router
+from neatsprint_chat.api.ws import router as ws_router
 from neatsprint_chat.settings import settings
 
 configure_logging(settings.service_name, settings.log_level, settings.version)
@@ -38,9 +41,25 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         engine = create_engine(settings.database_url)
         app.state.engine = engine
         app.state.session_factory = create_session_factory(engine)
+    app.state.redis = (
+        Redis.from_url(settings.redis_url, decode_responses=True)
+        if settings.redis_url
+        else None
+    )
+    if settings.jwks_url:
+        verifier = TokenVerifier(
+            issuer=settings.jwt_issuer,
+            audience=settings.jwt_audience,
+            jwks_url=settings.jwks_url,
+        )
+        install_auth(app, verifier)
+        app.state.token_verifier = verifier
     try:
         yield
     finally:
+        redis = getattr(app.state, "redis", None)
+        if redis is not None:
+            await redis.aclose()
         if engine is not None:
             await engine.dispose()
 
@@ -53,6 +72,7 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None if settings.is_production else "/openapi.json",
 )
+app.state.settings = settings
 
 app.add_middleware(
     CORSMiddleware,
@@ -74,6 +94,7 @@ app.include_router(
     )
 )
 app.include_router(api_router, prefix=f"/api/v1/{settings.api_prefix}")
+app.include_router(ws_router, prefix=f"/api/v1/{settings.api_prefix}")
 
 
 @app.get("/", include_in_schema=False)
