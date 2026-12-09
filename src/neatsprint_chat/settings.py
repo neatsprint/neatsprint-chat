@@ -21,6 +21,8 @@ class Settings(ServiceSettings):
     chat_ticket_ttl_seconds: int = 60
     chat_presence_ttl_seconds: int = 120
     chat_ws_ping_seconds: int = 30
+    chat_ws_max_minutes: int = 30
+    chat_max_connections_per_user: int = 8
 
     # Daily scrum reminder (P2-T06). Times are stored and compared in UTC.
     standup_scheduler_enabled: bool = True

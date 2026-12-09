@@ -7,7 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from neatsprint_chat.api.schemas import TicketCreate
-from neatsprint_chat.api.ws import presence_payload
+from neatsprint_chat.api.ws import presence_payload, user_connection_count
 
 
 def _connection(user_id: str, client: str) -> str:
@@ -57,3 +57,19 @@ def test_ticket_client_defaults_to_web_and_rejects_unknown() -> None:
     assert TicketCreate(client="MOBILE").client == "MOBILE"
     with pytest.raises(ValidationError):
         TicketCreate(client="TOASTER")
+
+
+def test_connection_count_targets_one_user() -> None:
+    user = str(uuid4())
+    other = str(uuid4())
+
+    values = [
+        _connection(user, "WEB"),
+        _connection(user, "DESKTOP"),
+        _connection(other, "MOBILE"),
+        user,
+    ]
+
+    assert user_connection_count(values, user) == 3
+    assert user_connection_count(values, other) == 1
+    assert user_connection_count(values, uuid4()) == 0
