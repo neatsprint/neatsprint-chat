@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime, time
 
 from neatsprint_lib.db import Base, SoftDeleteMixin, TenantMixin, TimestampMixin
 from neatsprint_lib.events import OutboxEvent as OutboxEvent  # noqa: F401 - register table
 from neatsprint_lib.ids import new_id
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
     String,
     Text,
+    Time,
     UniqueConstraint,
     func,
 )
@@ -43,6 +46,12 @@ class ChatChannel(Base, TenantMixin, TimestampMixin):
     description: Mapped[str | None] = mapped_column(Text)
     type: Mapped[str] = mapped_column(String(16), nullable=False, default="TEAM")
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    standup_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    standup_time: Mapped[time | None] = mapped_column(Time())
+    standup_prompt: Mapped[str | None] = mapped_column(Text)
+    standup_last_posted_on: Mapped[date | None] = mapped_column(Date)
 
 
 class ChatMessage(Base, TenantMixin, TimestampMixin, SoftDeleteMixin):
@@ -60,13 +69,16 @@ class ChatMessage(Base, TenantMixin, TimestampMixin, SoftDeleteMixin):
         ForeignKey("chat_channels.id", ondelete="CASCADE"),
         nullable=False,
     )
-    author_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    author_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True))
     body: Mapped[str] = mapped_column(Text, nullable=False)
     mentions: Mapped[list[uuid.UUID]] = mapped_column(
         PG_ARRAY(PG_UUID(as_uuid=True)), nullable=False, default=list
     )
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     client_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    system: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
 
 class ChatRead(Base, TenantMixin):

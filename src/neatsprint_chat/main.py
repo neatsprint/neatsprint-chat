@@ -6,6 +6,7 @@ access happens over HTTP or events, never through a shared database (ADR-002).
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -21,6 +22,7 @@ from redis.asyncio import Redis
 
 from neatsprint_chat.api.router import router as api_router
 from neatsprint_chat.api.ws import router as ws_router
+from neatsprint_chat.services.standup import run_standup_scheduler
 from neatsprint_chat.settings import settings
 
 configure_logging(settings.service_name, settings.log_level, settings.version)
@@ -54,9 +56,28 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         )
         install_auth(app, verifier)
         app.state.token_verifier = verifier
+    standup_stop: asyncio.Event | None = None
+    standup_task: asyncio.Task[None] | None = None
+    if engine is not None and settings.standup_scheduler_enabled:
+        standup_stop = asyncio.Event()
+        standup_task = asyncio.create_task(
+            run_standup_scheduler(
+                app.state.session_factory,
+                app.state.redis,
+                standup_stop,
+                settings.standup_check_seconds,
+            )
+        )
     try:
         yield
     finally:
+        if standup_stop is not None:
+            standup_stop.set()
+        if standup_task is not None:
+            try:
+                await asyncio.wait_for(standup_task, timeout=5)
+            except TimeoutError:
+                standup_task.cancel()
         redis = getattr(app.state, "redis", None)
         if redis is not None:
             await redis.aclose()

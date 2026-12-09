@@ -30,6 +30,23 @@ class MessageUpdate(BaseModel):
     body: str = Field(min_length=1, max_length=8000)
 
 
+class StandupConfig(BaseModel):
+    """Channel standup reminder settings (P2-T06). Time is UTC ``HH:MM``."""
+
+    enabled: bool
+    time: str | None = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    prompt: str | None = Field(default=None, max_length=500)
+
+
+class StandupPost(BaseModel):
+    """The three weekly-scrum answers, rendered into one message server-side."""
+
+    yesterday: str | None = Field(default=None, max_length=2000)
+    today: str | None = Field(default=None, max_length=2000)
+    blockers: str | None = Field(default=None, max_length=2000)
+    client_id: UUID | None = None
+
+
 class ReadRequest(BaseModel):
     message_id: UUID
 

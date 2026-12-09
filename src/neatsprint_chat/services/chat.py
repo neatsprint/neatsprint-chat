@@ -37,11 +37,12 @@ def message_payload(message: ChatMessage, *, include_body: bool = True) -> dict[
     return {
         "id": str(message.id),
         "channel_id": str(message.channel_id),
-        "author_id": str(message.author_id),
+        "author_id": str(message.author_id) if message.author_id else None,
         "body": message.body if include_body and message.deleted_at is None else None,
         "mentions": [str(item) for item in message.mentions],
         "edited_at": message.edited_at.isoformat() if message.edited_at else None,
         "deleted": message.deleted_at is not None,
+        "system": bool(message.system),
         "client_id": str(message.client_id) if message.client_id else None,
         "created_at": message.created_at.isoformat(),
     }
@@ -58,6 +59,18 @@ def channel_payload(
         "description": channel.description,
         "type": channel.type,
         "archived": channel.archived_at is not None,
+        "standup_enabled": bool(channel.standup_enabled),
+        "standup_time": (
+            f"{channel.standup_time.hour:02d}:{channel.standup_time.minute:02d}"
+            if channel.standup_time
+            else None
+        ),
+        "standup_prompt": channel.standup_prompt,
+        "standup_last_posted_on": (
+            channel.standup_last_posted_on.isoformat()
+            if channel.standup_last_posted_on
+            else None
+        ),
         "created_at": channel.created_at.isoformat(),
         "unread_count": unread_count,
         "last_message_at": last_message_at.isoformat() if last_message_at else None,
@@ -88,14 +101,21 @@ async def enforce_rate_limit(request: Request, principal_user: UUID, tenant_id: 
         return
 
 
-async def publish(request: Request, channel: str, payload: dict[str, object]) -> None:
-    redis: Redis | None = getattr(request.app.state, "redis", None)
+async def publish_event(
+    redis: Redis | None, channel: str, payload: dict[str, object]
+) -> None:
+    """Best-effort Redis Pub/Sub fan-out that also serves the background scheduler."""
     if redis is None:
         return
     try:
         await redis.publish(channel, json.dumps(payload, separators=(",", ":")))
     except Exception:  # noqa: BLE001 - live fan-out is best effort
         return
+
+
+async def publish(request: Request, channel: str, payload: dict[str, object]) -> None:
+    redis: Redis | None = getattr(request.app.state, "redis", None)
+    await publish_event(redis, channel, payload)
 
 
 def now() -> datetime:

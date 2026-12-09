@@ -22,5 +22,9 @@ class Settings(ServiceSettings):
     chat_presence_ttl_seconds: int = 120
     chat_ws_ping_seconds: int = 30
 
+    # Daily scrum reminder (P2-T06). Times are stored and compared in UTC.
+    standup_scheduler_enabled: bool = True
+    standup_check_seconds: int = 60
+
 
 settings = Settings()
