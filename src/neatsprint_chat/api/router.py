@@ -20,7 +20,7 @@ from neatsprint_lib.db import get_tenant_session
 from neatsprint_lib.errors import ApiError
 from neatsprint_lib.ids import new_id
 from redis.asyncio import Redis
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +32,8 @@ from neatsprint_chat.api.schemas import (
     ReadRequest,
     ReportCreate,
     ReportResolve,
+    StandupConfig,
+    StandupPost,
     TicketCreate,
     TicketOut,
 )
@@ -45,6 +47,7 @@ from neatsprint_chat.services.chat import (
     publish,
 )
 from neatsprint_chat.services.membership import require_membership, team_members, user_teams
+from neatsprint_chat.services.standup import has_standup_content, parse_hhmm, render_standup
 
 router = APIRouter(tags=["chat"])
 
@@ -100,7 +103,7 @@ async def _unread(session: AsyncSession, channel_id: UUID, user_id: UUID) -> int
     query = select(func.count()).select_from(ChatMessage).where(
         ChatMessage.channel_id == channel_id,
         ChatMessage.deleted_at.is_(None),
-        ChatMessage.author_id != user_id,
+        or_(ChatMessage.author_id.is_(None), ChatMessage.author_id != user_id),
     )
     if last is not None:
         anchor = await session.get(ChatMessage, last.last_read_message_id)
@@ -229,6 +232,108 @@ async def archive_channel(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@router.patch("/channels/{channel_id}/standup", summary="Configure the daily scrum reminder")
+async def configure_standup(
+    channel_id: UUID,
+    payload: StandupConfig,
+    principal: ChannelManage,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    channel = await accessible_channel(session, request, principal, channel_id)
+    if channel.archived_at is not None:
+        raise ApiError(409, "channel_archived", "This channel is archived.")
+    try:
+        standup_time = parse_hhmm(payload.time) if payload.time else channel.standup_time
+    except ValueError as exc:
+        raise ApiError(422, "validation_failed", "Use a UTC time in HH:MM format.") from exc
+    if payload.enabled and standup_time is None:
+        raise ApiError(
+            422, "validation_failed", "Set a UTC time before enabling the daily scrum."
+        )
+    channel.standup_enabled = payload.enabled
+    channel.standup_time = standup_time
+    if payload.prompt is not None:
+        channel.standup_prompt = payload.prompt.strip() or None
+    channel.updated_by = principal.user_id
+    await session.commit()
+    return JSONResponse(envelope(request, channel_payload(channel)))
+
+
+@router.post(
+    "/channels/{channel_id}/standup",
+    status_code=status.HTTP_201_CREATED,
+    summary="Post a daily scrum update",
+)
+async def post_standup(
+    channel_id: UUID,
+    payload: StandupPost,
+    principal: MessageSend,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    channel = await accessible_channel(
+        session, request, principal, channel_id, require_send=True
+    )
+    if channel.archived_at is not None:
+        raise ApiError(409, "channel_archived", "This channel is archived.")
+    answers = (payload.yesterday, payload.today, payload.blockers)
+    if not has_standup_content(*answers):
+        raise ApiError(422, "validation_failed", "Answer at least one scrum question.")
+    body = render_standup(payload.yesterday, payload.today, payload.blockers)
+    mentions = parse_mentions(body, [])
+    await enforce_rate_limit(request, principal.user_id, principal.tenant_id)
+
+    if payload.client_id is not None:
+        existing = (
+            await session.execute(
+                select(ChatMessage).where(
+                    ChatMessage.channel_id == channel_id,
+                    ChatMessage.client_id == payload.client_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            return JSONResponse(envelope(request, message_payload(existing)))
+
+    message = ChatMessage(
+        id=new_id(),
+        tenant_id=principal.tenant_id,
+        channel_id=channel_id,
+        author_id=principal.user_id,
+        body=body,
+        mentions=mentions,
+        client_id=payload.client_id,
+        created_by=principal.user_id,
+    )
+    session.add(message)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        existing = (
+            await session.execute(
+                select(ChatMessage).where(
+                    ChatMessage.channel_id == channel_id,
+                    ChatMessage.client_id == payload.client_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            return JSONResponse(envelope(request, message_payload(existing)))
+        raise ApiError(409, "duplicate_message", "The message was already sent.") from None
+
+    rendered = message_payload(message)
+    await publish(
+        request,
+        f"chat:channel:{channel_id}",
+        {"type": "message", "channel_id": str(channel_id), "message": rendered},
+    )
+    return JSONResponse(
+        envelope(request, rendered), status_code=status.HTTP_201_CREATED
+    )
+
+
 @router.get("/channels/{channel_id}/messages", summary="Message history (cursor)")
 async def list_messages(
     channel_id: UUID,
@@ -350,6 +455,8 @@ async def edit_message(
     if message is None or message.tenant_id != principal.tenant_id:
         raise ApiError(404, "not_found", "Message not found.")
     await accessible_channel(session, request, principal, message.channel_id)
+    if message.system:
+        raise ApiError(403, "system_message", "System messages cannot be edited.")
     if message.author_id != principal.user_id:
         raise ApiError(403, "permission_denied", "You can only edit your own messages.")
     if message.deleted_at is not None:
@@ -456,6 +563,8 @@ async def report_message(
     )
     if message.author_id == principal.user_id:
         raise ApiError(403, "self_report_forbidden", "You cannot report your own message.")
+    if message.system:
+        raise ApiError(403, "system_message", "System messages cannot be reported.")
     if message.deleted_at is not None:
         raise ApiError(404, "not_found", "Message not found.")
     existing = (
