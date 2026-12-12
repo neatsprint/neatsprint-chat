@@ -21,6 +21,7 @@ from neatsprint_lib.logging import configure_logging
 from redis.asyncio import Redis
 
 from neatsprint_chat.api.router import router as api_router
+from neatsprint_chat.api.tenancy_api import router as tenancy_router
 from neatsprint_chat.api.ws import router as ws_router
 from neatsprint_chat.services.standup import run_standup_scheduler
 from neatsprint_chat.settings import settings
@@ -116,6 +117,7 @@ app.include_router(
 )
 app.include_router(api_router, prefix=f"/api/v1/{settings.api_prefix}")
 app.include_router(ws_router, prefix=f"/api/v1/{settings.api_prefix}")
+app.include_router(tenancy_router)
 
 
 @app.get("/", include_in_schema=False)
