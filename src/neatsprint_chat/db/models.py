@@ -28,7 +28,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 CHANNEL_TYPES = ("TEAM", "PROJECT")
 
 
-class ChatChannel(Base, TenantMixin, TimestampMixin):
+class ChatChannel(Base, TenantMixin, TimestampMixin, SoftDeleteMixin):
     """A conversation bound to one team (and optionally a project)."""
 
     __tablename__ = "chat_channels"
