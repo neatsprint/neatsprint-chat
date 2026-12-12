@@ -83,7 +83,11 @@ async def accessible_channel(
     require_send: bool = False,
 ) -> ChatChannel:
     channel = await session.get(ChatChannel, channel_id)
-    if channel is None or channel.tenant_id != principal.tenant_id:
+    if (
+        channel is None
+        or channel.tenant_id != principal.tenant_id
+        or channel.deleted_at is not None
+    ):
         raise ApiError(404, "not_found", "Channel not found.")
     members = await team_members(request.app, principal.tenant_id, channel.team_id)
     if members is None:
@@ -117,7 +121,10 @@ async def list_channels(
     principal: ChannelView, request: Request, session: SessionDep
 ) -> JSONResponse:
     manage = principal.can(MANAGE_PERMISSION)
-    query = select(ChatChannel).where(ChatChannel.tenant_id == principal.tenant_id)
+    query = select(ChatChannel).where(
+        ChatChannel.tenant_id == principal.tenant_id,
+        ChatChannel.deleted_at.is_(None),
+    )
     if not manage:
         teams = await user_teams(request.app, principal.tenant_id, principal.user_id)
         if teams is None:
@@ -216,19 +223,22 @@ async def update_channel(
 @router.delete(
     "/channels/{channel_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Archive a channel",
+    summary="Delete a channel",
 )
-async def archive_channel(
+async def delete_channel(
     channel_id: UUID,
     principal: ChannelManage,
     request: Request,
     session: SessionDep,
 ) -> Response:
+    """Remove a channel for everyone (soft delete; history is kept for audit).
+
+    Archive is the reversible option and lives on the update payload (`archived`).
+    """
     channel = await accessible_channel(session, request, principal, channel_id)
-    if channel.archived_at is None:
-        channel.archived_at = now()
-        channel.updated_by = principal.user_id
-        await session.commit()
+    channel.deleted_at = now()
+    channel.updated_by = principal.user_id
+    await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
